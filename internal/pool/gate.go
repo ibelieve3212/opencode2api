@@ -110,8 +110,15 @@ func (g *Gate) rounds(ctx context.Context) {
 		pause = 20 * time.Second
 	}
 	for ctx.Err() == nil {
-		if expired := g.Pool.ExpireLeases(time.Now()); len(expired) > 0 {
+		now := time.Now()
+		if expired := g.Pool.ExpireLeases(now); len(expired) > 0 {
 			g.log("~ 租约到期：%d 个出口回候选复验", len(expired))
+		}
+		// 健康池轮换：待得最久的一批退回总池休息，位置留给新的一批。
+		if retired := g.Pool.Rotate(now); len(retired) > 0 {
+			st := g.Pool.Snapshot()
+			g.log("~ 健康池轮换：%d 个出口退回总池休息 %s（在册 %d，休息 %d）",
+				len(retired), g.Pool.Config().RotateRest.Round(time.Second), st.Health, st.Rest)
 		}
 		if g.Target > 0 {
 			if h := g.Pool.HealthCount(); h >= g.Target {

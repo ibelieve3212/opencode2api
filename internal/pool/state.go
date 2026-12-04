@@ -37,6 +37,14 @@ type Config struct {
 	// 到 08:00 重置后才复验。补回是按分钟计的、日窗口按 08:00 重置，两者各占多少
 	// 没测出来，所以按"探一次扣一格日额度"保守记账。
 	ProbeBudget int
+
+	// 健康池轮换：出口在健康池里待够 RotateAfter 就退回总池休息 RotateRest，
+	// 每轮最多退掉当前在册的 RotatePercent%。不轮换的话，最先探通的那一批会
+	// 一直占着健康池，后面的出口永远轮不到；对按 IP 限额的目标来说，就等于
+	// 一直烧同一批地址。
+	RotateAfter   time.Duration
+	RotatePercent int
+	RotateRest    time.Duration
 }
 
 // DefaultConfig 与 Python 版线上参数一致。
@@ -52,6 +60,10 @@ func DefaultConfig() Config {
 		ResetHour:     8,
 		HealthLease:   15 * time.Minute,
 		ProbeBudget:   3,
+		// 默认不轮换，由 -rotate-after 打开。
+		RotateAfter:   0,
+		RotatePercent: 25,
+		RotateRest:    10 * time.Minute,
 	}
 }
 
@@ -59,6 +71,7 @@ func DefaultConfig() Config {
 type Stats struct {
 	Master   int   `json:"master"`
 	Health   int   `json:"health"`
+	Rest     int   `json:"rest"`
 	Buffer   int   `json:"buffer"`
 	Cool     int   `json:"cool"`
 	Dead     int   `json:"dead"`
@@ -85,6 +98,8 @@ type Pool struct {
 	probeN   map[string]int       // 该 ip 今天被探通了几次（= 烧掉几个额度）；按出口 IP 记，不随凭据刷新清零
 	probeDay string               // probeN/quotaN 属于哪个额度日（到点整体清零）
 	lease    map[string]time.Time // 健康池租约：token -> 到期
+	admitted map[string]time.Time // 健康池：token -> 入池时刻（轮换按它排队）
+	rest     map[string]time.Time // 轮换退下的出口：ip -> 休息到什么时候
 	inFlight map[string]bool      // 正在探测的 ip
 	idx      int
 	stats    Stats
@@ -114,6 +129,8 @@ func New(cfg Config, dir string) (*Pool, error) {
 		quotaN:   map[string]int{},
 		probeN:   map[string]int{},
 		lease:    map[string]time.Time{},
+		admitted: map[string]time.Time{},
+		rest:     map[string]time.Time{},
 		inFlight: map[string]bool{},
 		dir:      dir,
 	}
@@ -145,6 +162,9 @@ func (p *Pool) IsBlocked(ip string, now time.Time) bool {
 	if t, ok := p.dead[ip]; ok && t.After(now) {
 		return true
 	}
+	if t, ok := p.rest[ip]; ok && t.After(now) {
+		return true
+	}
 	return false
 }
 
@@ -163,6 +183,8 @@ func (p *Pool) Admit(e *Exit) bool {
 	}
 	p.health[e.Token()] = e.Clone()
 	p.lease[e.Token()] = time.Now().Add(p.cfg.HealthLease)
+	p.admitted[e.Token()] = time.Now()
+	delete(p.rest, e.IP)
 	delete(p.cool, e.IP)
 	delete(p.buffer, e.IP)
 	delete(p.dead, e.IP)
@@ -364,6 +386,71 @@ func (p *Pool) ExpireLeases(now time.Time) []string {
 	return expired
 }
 
+// Rotate 把健康池里待得最久的一批退回总池休息，位置让给新的一批。
+//
+// 这是"健康池轮换"的入口：不轮换的话，最先探通的那几十个出口会一直占着位置，
+// 后面的出口永远没机会被用到；对按 IP 限额/限流的目标来说，等于一直烧同一批
+// 地址，整池产能被一小撮出口吃干。
+//
+// 返回被退下的 token，供调用方打日志。
+func (p *Pool) Rotate(now time.Time) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.cfg.RotateAfter <= 0 || len(p.health) == 0 {
+		return nil
+	}
+	// 先把休息到期的清掉，免得 rest 表无限膨胀。
+	for ip, until := range p.rest {
+		if !until.After(now) {
+			delete(p.rest, ip)
+		}
+	}
+	type entry struct {
+		token string
+		at    time.Time
+	}
+	stale := make([]entry, 0, len(p.health))
+	for token := range p.health {
+		at, ok := p.admitted[token]
+		if !ok {
+			at = now // 老快照没有入池时刻：当作刚到，别一上来就退
+			p.admitted[token] = at
+		}
+		if now.Sub(at) >= p.cfg.RotateAfter {
+			stale = append(stale, entry{token, at})
+		}
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	sort.Slice(stale, func(a, b int) bool { return stale[a].at.Before(stale[b].at) })
+
+	pct := p.cfg.RotatePercent
+	if pct <= 0 {
+		pct = 25
+	}
+	quota := len(p.health) * pct / 100
+	if quota < 1 {
+		quota = 1
+	}
+	if quota > len(stale) {
+		quota = len(stale)
+	}
+
+	out := make([]string, 0, quota)
+	for _, s := range stale[:quota] {
+		e := p.health[s.token]
+		delete(p.health, s.token)
+		delete(p.lease, s.token)
+		delete(p.admitted, s.token)
+		if e != nil {
+			p.rest[e.IP] = now.Add(p.cfg.RotateRest)
+			out = append(out, s.token)
+		}
+	}
+	return out
+}
+
 // ---------- 取出口 ----------
 
 // Pick 从健康池轮询取一个出口。没人可发时返回 nil（宁可 5xx 也不发错出口）。
@@ -398,6 +485,24 @@ func (p *Pool) ByToken(token string) *Exit {
 	return nil
 }
 
+// Resting 报告该 token 对应的出口是否正处于轮换休息期。
+//
+// 休息中的出口不该直接对外服务，但它的 token 仍然是合法的（下游清单不会因为
+// 换批而失效），调用方据此把它转给健康池里的下一个出口。
+func (p *Pool) Resting(token string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	for _, e := range p.master {
+		if e == nil || e.Token() != token {
+			continue
+		}
+		t, ok := p.rest[e.IP]
+		return ok && t.After(now)
+	}
+	return false
+}
+
 // Tokens 返回健康池全部 token（已排序，便于稳定导出）。
 func (p *Pool) Tokens() []string {
 	p.mu.Lock()
@@ -418,6 +523,12 @@ func (p *Pool) Snapshot() Stats {
 	s := p.stats
 	s.Master = len(p.master)
 	s.Health = len(p.health)
+	s.Rest = 0
+	for _, t := range p.rest {
+		if t.After(now) {
+			s.Rest++
+		}
+	}
 	s.Buffer = 0
 	for _, h := range p.buffer {
 		if h.Until.After(now) {

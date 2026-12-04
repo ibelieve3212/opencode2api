@@ -43,6 +43,12 @@ func parseFlags() options {
 	flag.DurationVar(&o.deadTTL, "dead-ttl", 24*time.Hour, "坏池沉睡时长上限")
 	flag.IntVar(&o.releaseBatch, "release-batch", 300,
 		"每 30 秒最多从冷却/缓冲/坏池放回多少个候选（0=不限）")
+	flag.DurationVar(&o.rotateAfter, "rotate-after", 0,
+		"健康池轮换：出口待够这么久就退回总池（0 = 不轮换）")
+	flag.IntVar(&o.rotatePercent, "rotate-percent", 25,
+		"每轮换掉健康池的百分之几")
+	flag.DurationVar(&o.rotateRest, "rotate-rest", 10*time.Minute,
+		"退下的出口休息多久后可以重新过门槛")
 	flag.BoolVar(&o.sweep, "sweep", false, "全量扫描模式（不受健康池目标限制）")
 	flag.Parse()
 	return o

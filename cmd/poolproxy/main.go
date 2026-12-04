@@ -59,6 +59,9 @@ type options struct {
 	deadTTL       time.Duration
 	sweep         bool
 	releaseBatch  int
+	rotateAfter   time.Duration
+	rotatePercent int
+	rotateRest    time.Duration
 }
 
 func run(o options) error {
@@ -72,6 +75,9 @@ func run(o options) error {
 	cfg.QuotaTTL = o.quotaTTL
 	cfg.ProbeBudget = o.probeBudget
 	cfg.HealthLease = o.healthLease
+	cfg.RotateAfter = o.rotateAfter
+	cfg.RotatePercent = o.rotatePercent
+	cfg.RotateRest = o.rotateRest
 
 	if err := os.MkdirAll(o.stateDir, 0o755); err != nil {
 		return err
@@ -122,6 +128,8 @@ func run(o options) error {
 	log.Printf("准入门槛（通用）：%d 并发进程内探测，目标健康池 %d，探活目标 %s，"+
 		"租约 %s，抽样间隔 %s", o.conc, target, o.gateURL,
 		o.healthLease, o.samplePause)
+	log.Printf("健康池轮换：%s 一轮退 %d%%，休息 %s（0 = 不轮换）",
+		o.rotateAfter, o.rotatePercent, o.rotateRest)
 
 	// 下游端口
 	ls := &pool.Listener{Pool: p, Log: log.Printf, Host: o.exportHost}

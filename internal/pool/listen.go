@@ -182,6 +182,13 @@ func (l *Listener) handleToken(conn net.Conn) {
 	}
 	token := tokenFromAuth(req.Header.Get("Proxy-Authorization"))
 	e := l.Pool.ByToken(token)
+	if e != nil && l.Pool.Resting(token) {
+		// 轮换退下休息的出口：不直接服务，转给健康池里的下一个。token 依然有效，
+		// 所以下游清单不用跟着池子换批而变。
+		if alt := l.Pool.Pick(); alt != nil {
+			e = alt
+		}
+	}
 	if e == nil {
 		conn.Write([]byte("HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n"))
 		return
