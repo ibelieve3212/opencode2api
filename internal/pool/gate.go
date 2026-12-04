@@ -71,7 +71,7 @@ type Gate struct {
 	Target      int           // >0 时健康池达标就停止取样；0 = 一直扫
 	Sample      int           // 每轮取样出口数；0 = 按健康池缺口自动算
 	Pause       time.Duration // 两轮之间的间隔
-	Log      func(format string, args ...any)
+	Log         func(format string, args ...any)
 	// ProbeURL 返回探测该出口时使用的代理地址。变体协议不能直连拨号，
 	// 必须经池子自己的 token 代理转发。留空则退回 e.ProxyURL()。
 	ProbeURL func(e *Exit) string

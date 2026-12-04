@@ -109,7 +109,7 @@ func run(o options) error {
 	}
 	gate := &pool.Gate{
 		Pool: p, Channels: ch,
-		URL: o.gateURL,
+		URL:     o.gateURL,
 		Timeout: o.probeTimeout, Concurrency: o.conc, Target: target,
 		Sample: o.sample, Pause: o.samplePause,
 		Log: log.Printf,
