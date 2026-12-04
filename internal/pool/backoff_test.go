@@ -47,13 +47,10 @@ func TestQuotaLadderIgnoresRetryAfter(t *testing.T) {
 	}
 	e := &Exit{IP: "203.0.113.9", Port: 6300, Kind: KindExt}
 
+	// 通用池：429 是目标站的限流，隧道本身是通的 —— 出口健康。
 	v := Classify(gateway.ExitProbeResult{Status: 429, RetryAfter: 20 * time.Hour}, cfg)
-	if v.Kind != "quota" {
-		t.Fatalf("429 应判 quota，实际 %q", v.Kind)
-	}
-	// 上游的 20 小时只该出现在日志里，不该变成压制时长。
-	if !strings.Contains(v.Reason, "仅作参考") {
-		t.Fatalf("上游的 Retry-After 只该记成参考信息，实际 %q", v.Reason)
+	if v.Kind != "healthy" {
+		t.Fatalf("429 说明隧道通了，应判 healthy，实际 %q", v.Kind)
 	}
 
 	want := []time.Duration{

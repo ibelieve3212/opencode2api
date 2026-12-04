@@ -42,7 +42,6 @@ type options struct {
 	healthTarget  int
 	conc          int
 	probeTimeout  time.Duration
-	probeModels   []string
 	sample        int
 	samplePause   time.Duration
 	healthLease   time.Duration
@@ -110,10 +109,9 @@ func run(o options) error {
 	}
 	gate := &pool.Gate{
 		Pool: p, Channels: ch,
-		BaseURL: o.gateURL, Models: o.probeModels,
+		URL: o.gateURL,
 		Timeout: o.probeTimeout, Concurrency: o.conc, Target: target,
 		Sample: o.sample, Pause: o.samplePause,
-		Attempts: o.quotaAttempts, RetryGap: o.quotaGap,
 		Log: log.Printf,
 		// 变体协议（雷神/UU）不能按出口直连拨号，统一经池子自己的 token 代理。
 		ProbeURL: func(e *pool.Exit) string {
@@ -121,12 +119,9 @@ func run(o options) error {
 		},
 	}
 	go gate.Run(ctx)
-	log.Printf("准入门槛：%d 并发进程内探测（bun 指纹，与 2api 同源），目标健康池 %d，"+
-		"探针模型 %v，租约 %s，抽样间隔 %s", o.conc, target, o.probeModels,
+	log.Printf("准入门槛（通用）：%d 并发进程内探测，目标健康池 %d，探活目标 %s，"+
+		"租约 %s，抽样间隔 %s", o.conc, target, o.gateURL,
 		o.healthLease, o.samplePause)
-	log.Printf("429 消化：同一出口先问 %d 次、间隔 %s 才判死；冷却阶梯 %s 起每次 ×4、封顶 %s；"+
-		"每个出口每天最多探通 %d 次", o.quotaAttempts, o.quotaGap, o.quotaBackoff,
-		o.quotaTTL, o.probeBudget)
 
 	// 下游端口
 	ls := &pool.Listener{Pool: p, Log: log.Printf, Host: o.exportHost}

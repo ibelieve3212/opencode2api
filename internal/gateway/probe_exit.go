@@ -14,6 +14,7 @@ package gateway
 import (
 	"context"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/ibelieve3212/opencode2api/internal/config"
@@ -91,5 +92,56 @@ func ProbeExit(ctx context.Context, proxyURL, baseURL, model string, timeout tim
 	if resp.StatusCode == 429 {
 		out.RetryAfter = retryAfterHint(resp.Header)
 	}
+	return out
+}
+
+// ProbeHTTP 经 proxyURL 发一次普通 GET，用来判断这个出口能不能承载流量。
+//
+// 与任何具体业务无关：只要拿到了 HTTP 响应（任何状态码）就说明隧道是通的，
+// 4xx/5xx 是目标站自己的策略或故障，不能拿来给出口定性。只有连不上、超时、
+// 空响应才是出口的问题。
+func ProbeHTTP(ctx context.Context, proxyURL, rawURL string, timeout time.Duration) (out ExitProbeResult) {
+	started := time.Now()
+	defer func() { out.Latency = time.Since(started).Milliseconds() }()
+
+	secs := int(timeout.Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	perf := config.PerformanceConfig{
+		MaxIdleConns:           1,
+		MaxIdleConnsPerHost:    1,
+		MaxConnsPerHost:        1,
+		IdleConnTimeoutSeconds: 5,
+		ConnectTimeoutSeconds:  secs,
+	}
+	pool, err := transportPool([]string{proxyURL}, perf, timeout)
+	if err != nil {
+		out.Err = err.Error()
+		return out
+	}
+	if len(pool.items) == 0 {
+		out.Err = "no transport"
+		return out
+	}
+	client := pool.items[0].bun
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		out.Err = "request: " + err.Error()
+		return out
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; poolproxy/1.0)")
+	req.Header.Set("Accept", "*/*")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		out.Err = err.Error()
+		return out
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	out.Status = resp.StatusCode
 	return out
 }
