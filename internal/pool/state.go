@@ -393,11 +393,11 @@ func (p *Pool) ExpireLeases(now time.Time) []string {
 // 地址，整池产能被一小撮出口吃干。
 //
 // 返回被退下的 token，供调用方打日志。
-func (p *Pool) Rotate(now time.Time) []string {
+func (p *Pool) Rotate(now time.Time) (retired []string, available int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cfg.RotateAfter <= 0 || len(p.health) == 0 {
-		return nil
+		return nil, 0
 	}
 	// 先把休息到期的清掉，免得 rest 表无限膨胀。
 	for ip, until := range p.rest {
@@ -421,9 +421,34 @@ func (p *Pool) Rotate(now time.Time) []string {
 		}
 	}
 	if len(stale) == 0 {
-		return nil
+		return nil, available
 	}
 	sort.Slice(stale, func(a, b int) bool { return stale[a].at.Before(stale[b].at) })
+
+	// 换批要有"接得住"的候选：退下来的位置得有人补，否则只是把产能空转掉一轮，
+	// 十分钟后同一批又回来——看着在轮换，实际一点新出口都没用上。
+	inHealth := make(map[string]struct{}, len(p.health))
+	for _, e := range p.health {
+		if e != nil {
+			inHealth[e.IP] = struct{}{}
+		}
+	}
+	available := 0
+	for ip, e := range p.master {
+		if e == nil || e.Expired(now) {
+			continue
+		}
+		if _, ok := inHealth[ip]; ok {
+			continue
+		}
+		if p.IsBlocked(ip, now) {
+			continue
+		}
+		available++
+	}
+	if available <= 0 {
+		return nil, 0
+	}
 
 	pct := p.cfg.RotatePercent
 	if pct <= 0 {
@@ -436,8 +461,11 @@ func (p *Pool) Rotate(now time.Time) []string {
 	if quota > len(stale) {
 		quota = len(stale)
 	}
+	if quota > available {
+		quota = available
+	}
 
-	out := make([]string, 0, quota)
+	retired = make([]string, 0, quota)
 	for _, s := range stale[:quota] {
 		e := p.health[s.token]
 		delete(p.health, s.token)
@@ -445,10 +473,10 @@ func (p *Pool) Rotate(now time.Time) []string {
 		delete(p.admitted, s.token)
 		if e != nil {
 			p.rest[e.IP] = now.Add(p.cfg.RotateRest)
-			out = append(out, s.token)
+			retired = append(retired, s.token)
 		}
 	}
-	return out
+	return retired, available
 }
 
 // ---------- 取出口 ----------
